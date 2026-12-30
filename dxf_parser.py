@@ -1,191 +1,103 @@
-import os
-import re
-import ezdxf
-from shapely.geometry import LineString, Point
+from datetime import datetime
+import shapefile
 
-from config import (
-    MATERIAL_MAP,
-    MIN_PIPE_LENGTH,
-    SEARCH_RADIUS_PIPE,
-    SEARCH_RADIUS_WELL,
-)
+def build_kk_records(wells: list[dict], pipes: list[dict], defaults: dict, latlon_fn=None) -> list[dict]:
+    """Собирает записи колодцев с привязкой входящих/исходящих труб по NODE_A/NODE_B."""
+    now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    incoming_by_well: dict[int, list[dict]] = {}
+    outgoing_by_well: dict[int, list[dict]] = {}
 
+    for p in pipes:
+        if p.get("node_a"):
+            outgoing_by_well.setdefault(p["node_a"], []).append(p)
+        if p.get("node_b"):
+            incoming_by_well.setdefault(p["node_b"], []).append(p)
 
-def match_layer(layer_name: str, patterns: list[str]) -> bool:
-    name = layer_name.lower().strip()
-    return any(re.search(p, name) for p in patterns)
+    records = []
+    for idx, w in enumerate(wells, start=1):
+        z_luk = float(w.get("z_top") or 0.0)
+        z_lot = float(w.get("z_bot") or 0.0)
+        depth = round(z_luk - z_lot, 2) if (z_luk > 0 and z_lot > 0 and z_luk >= z_lot) else 0.0
 
+        inc = incoming_by_well.get(w["well_id"], [])
+        out = outgoing_by_well.get(w["well_id"], [])
 
-def parse_pipe_text(text: str) -> tuple[str, int]:
-    """Извлекает материал и диаметр из строки вида 'ст. 150', 'ПЭ Ø110', 'd=200 чуг'."""
-    clean = text.replace("\n", " ").strip()
-    material = ""
-    diameter = 0
+        def diam_m(pipe: dict) -> float:
+            d_mm = int(pipe.get("diameter") or 0)
+            return round(d_mm / 1000.0, 3) if d_mm > 0 else 0.0
 
-    for pattern, norm_name in MATERIAL_MAP.items():
-        if re.search(pattern, clean, flags=re.IGNORECASE):
-            material = norm_name
-            break
+        lat, lon = (latlon_fn(w["coord"][0], w["coord"][1]) if latlon_fn else (0.0, 0.0))
 
-    diam_match = re.search(
-        r"(?:d|д|ду|ø|ф|%%c)?\s*=?\s*(\d{2,4})\b", clean, flags=re.IGNORECASE
-    )
-    if diam_match:
-        val = int(diam_match.group(1))
-        if 15 <= val <= 2000:
-            diameter = val
-
-    return material, diameter
-
-
-def parse_well_elevations(text: str) -> tuple[float, float]:
-    """Ищет отметки люка и лотка (числа формата 142.35 / 139.80)."""
-    nums = [float(x) for x in re.findall(r"\b\d{2,3}\.\d{2}\b", text)]
-    if len(nums) >= 2:
-        return max(nums), min(nums)
-    if len(nums) == 1:
-        return nums[0], 0.0
-    return 0.0, 0.0
-
-
-def extract_texts(msp) -> list[dict]:
-    texts = []
-    for e in msp.query("TEXT MTEXT"):
-        try:
-            content = e.plain_text() if e.dxftype() == "MTEXT" else e.dxf.text
-            content = content.strip()
-            if not content:
-                continue
-            pos = e.dxf.insert
-            texts.append({
-                "text": content,
-                "geom": Point(float(pos.x), float(pos.y)),
-                "layer": e.dxf.layer,
-            })
-        except Exception:
-            continue
-    return texts
+        rec = {
+            "NAME": w.get("name") or f"К{idx}",
+            "SYS_WASTE": defaults["SYSTEM_TYPE"],
+            "OWNER": defaults["OWNER"],
+            "INFO_SRC": defaults["INFO_SOURCE"],
+            "NOTE_KK": w.get("source", "")[:80],
+            "LAT": round(lat, 8),
+            "LON": round(lon, 8),
+            "W_DIAM_MM": int(w.get("well_diam_mm") or defaults["WELL_DIAM_MM"]),
+            "W_TYPE": defaults["WELL_TYPE"],
+            "W_MAT": defaults["WELL_MATERIAL"],
+            "Z_LUK": round(z_luk, 4),
+            "Z_LOTOK": round(z_lot, 4),
+            "DEPTH_M": depth,
+            "OUT_D_M": diam_m(out[0]) if out else 0.0,
+            "OUT_MAT": (out[0].get("material") or "") if out else "",
+            "IN1_D_M": diam_m(inc[0]) if len(inc) > 0 else 0.0,
+            "IN1_MAT": (inc[0].get("material") or "") if len(inc) > 0 else "",
+            "IN2_D_M": diam_m(inc[1]) if len(inc) > 1 else 0.0,
+            "IN2_MAT": (inc[1].get("material") or "") if len(inc) > 1 else "",
+            "IN3_D_M": diam_m(inc[2]) if len(inc) > 2 else 0.0,
+            "IN3_MAT": (inc[2].get("material") or "") if len(inc) > 2 else "",
+            "UPD_DATE": now_str,
+            "RAW_TEXT": (w.get("raw_text") or "")[:80],
+            "coord": w["coord"],
+        }
+        records.append(rec)
+    return records
 
 
-def _extract_insert_attrib_text(entity) -> str:
-    parts = []
-    try:
-        for attrib in entity.attribs:
-            txt = (attrib.dxf.text or "").strip()
-            if txt:
-                parts.append(txt)
-    except Exception:
-        pass
-    return " ".join(parts)
+def save_kk_shp(records: list[dict], out_path: str) -> None:
+    if not records:
+        return
+    with shapefile.Writer(out_path, shapeType=shapefile.POINT, encoding="cp1251") as w:
+        # Имена полей строго <= 10 символов DBF
+        w.field("NAME", "C", 20)
+        w.field("SYS_WASTE", "C", 24)
+        w.field("OWNER", "C", 40)
+        w.field("INFO_SRC", "C", 24)
+        w.field("NOTE_KK", "C", 80)
+        w.field("LAT", "N", 12, 8)
+        w.field("LON", "N", 12, 8)
+        w.field("W_DIAM_MM", "N", 6, 0)
+        w.field("W_TYPE", "C", 20)
+        w.field("W_MAT", "C", 24)
+        w.field("Z_LUK", "N", 10, 4)
+        w.field("Z_LOTOK", "N", 10, 4)
+        w.field("DEPTH_M", "N", 8, 2)
+        w.field("OUT_D_M", "N", 6, 3)
+        w.field("OUT_MAT", "C", 20)
+        w.field("IN1_D_M", "N", 6, 3)
+        w.field("IN1_MAT", "C", 20)
+        w.field("IN2_D_M", "N", 6, 3)
+        w.field("IN2_MAT", "C", 20)
+        w.field("IN3_D_M", "N", 6, 3)
+        w.field("IN3_MAT", "C", 20)
+        w.field("UPD_DATE", "C", 20)
+        w.field("RAW_TEXT", "C", 80)
 
-
-def extract_network_from_dxf(
-    dxf_path: str, layer_patterns: list[str]
-) -> tuple[list[dict], list[dict]]:
-    doc = ezdxf.readfile(dxf_path)
-    msp = doc.modelspace()
-    filename = os.path.basename(dxf_path)
-
-    all_texts = extract_texts(msp)
-    pipes = []
-    wells = []
-
-    # 1. Трубы
-    for e in msp.query("LINE LWPOLYLINE POLYLINE"):
-        layer = e.dxf.layer
-        if not match_layer(layer, layer_patterns):
-            continue
-
-        coords: list[tuple[float, float]] = []
-        if e.dxftype() == "LINE":
-            coords = [
-                (float(e.dxf.start.x), float(e.dxf.start.y)),
-                (float(e.dxf.end.x), float(e.dxf.end.y)),
-            ]
-        elif e.dxftype() == "LWPOLYLINE":
-            coords = [(float(p[0]), float(p[1])) for p in e.get_points("xy")]
-            if e.closed and len(coords) >= 2 and coords[0] != coords[-1]:
-                coords.append(coords[0])
-        elif e.dxftype() == "POLYLINE":
-            coords = [
-                (float(v.dxf.location.x), float(v.dxf.location.y))
-                for v in e.vertices
-            ]
-            if e.is_closed and len(coords) >= 2 and coords[0] != coords[-1]:
-                coords.append(coords[0])
-
-        if len(coords) < 2:
-            continue
-
-        line = LineString(coords)
-        if line.length < MIN_PIPE_LENGTH:
-            continue
-
-        best_mat, best_diam, best_raw = "", 0, ""
-        min_dist = SEARCH_RADIUS_PIPE
-
-        for t in all_texts:
-            d = line.distance(t["geom"])
-            if d < min_dist:
-                mat, diam = parse_pipe_text(t["text"])
-                if mat or diam > 0:
-                    min_dist = d
-                    best_mat, best_diam, best_raw = mat, diam, t["text"]
-
-        pipes.append({
-            "coords": coords,
-            "source": filename[:50],
-            "layer": layer[:40],
-            "material": best_mat,
-            "diameter": best_diam,
-            "length": round(line.length, 2),
-            "node_a": 0,
-            "node_b": 0,
-            "snapped": "",
-            "raw_text": best_raw[:80],
-        })
-
-    # 2. Колодцы
-    for e in msp.query("INSERT CIRCLE POINT"):
-        layer = e.dxf.layer
-        if not match_layer(layer, layer_patterns):
-            continue
-
-        if e.dxftype() == "INSERT":
-            pt = (float(e.dxf.insert.x), float(e.dxf.insert.y))
-            attrib_text = _extract_insert_attrib_text(e)
-        elif e.dxftype() == "CIRCLE":
-            pt = (float(e.dxf.center.x), float(e.dxf.center.y))
-            attrib_text = ""
-        else:
-            pt = (float(e.dxf.location.x), float(e.dxf.location.y))
-            attrib_text = ""
-
-        z_top, z_bot, best_raw = 0.0, 0.0, ""
-        if attrib_text:
-            z_top, z_bot = parse_well_elevations(attrib_text)
-            if z_top > 0:
-                best_raw = attrib_text
-
-        if z_top == 0.0:
-            p_geom = Point(pt)
-            min_dist = SEARCH_RADIUS_WELL
-            for t in all_texts:
-                d = p_geom.distance(t["geom"])
-                if d < min_dist:
-                    zt, zb = parse_well_elevations(t["text"])
-                    if zt > 0:
-                        min_dist = d
-                        z_top, z_bot, best_raw = zt, zb, t["text"]
-
-        wells.append({
-            "well_id": 0,
-            "coord": pt,
-            "source": filename[:50],
-            "layer": layer[:40],
-            "z_top": z_top,
-            "z_bot": z_bot,
-            "raw_text": best_raw[:80],
-        })
-
-    return pipes, wells
+        for r in records:
+            w.point(r["coord"][0], r["coord"][1])
+            w.record(
+                r["NAME"], r["SYS_WASTE"], r["OWNER"], r["INFO_SRC"], r["NOTE_KK"],
+                r["LAT"], r["LON"], r["W_DIAM_MM"], r["W_TYPE"], r["W_MAT"],
+                r["Z_LUK"], r["Z_LOTOK"], r["DEPTH_M"],
+                r["OUT_D_M"], r["OUT_MAT"],
+                r["IN1_D_M"], r["IN1_MAT"],
+                r["IN2_D_M"], r["IN2_MAT"],
+                r["IN3_D_M"], r["IN3_MAT"],
+                r["UPD_DATE"], r["RAW_TEXT"],
+            )
+    with open(out_path + ".cpg", "w", encoding="ascii") as f:
+        f.write("cp1251")
