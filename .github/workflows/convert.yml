@@ -1,0 +1,44 @@
+name: Convert DXF to ZuluGIS SHP
+
+on:
+  push:
+    paths:
+      - "input_dxf/**"
+      - "*.py"
+      - "requirements.txt"
+      - ".github/workflows/convert.yml"
+  workflow_dispatch:
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run DXF parser and topology snapping
+        run: python main.py
+
+      - name: Publish summary report
+        if: always()
+        run: |
+          if [ -f output_shp/report.md ]; then
+            cat output_shp/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Shapefiles artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zulu-shapefiles
+          path: output_shp/
+          if-no-files-found: warn
+          retention-days: 30
