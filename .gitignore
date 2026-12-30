@@ -1,0 +1,4 @@
+output_shp/
+__pycache__/
+*.pyc
+.venv/
